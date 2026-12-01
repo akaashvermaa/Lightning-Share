@@ -123,6 +123,8 @@ export interface DiscoveryMessage {
   deviceId: string;
   deviceName: string;
   port: number;
+  addresses?: string[];
+  isReply?: boolean;
   capabilities?: DeviceCapabilities;
 }
 

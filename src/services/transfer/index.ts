@@ -6,6 +6,7 @@ import * as os from 'os';
 import { deflateRaw, inflateRaw } from 'zlib';
 import { promisify } from 'util';
 import { EventEmitter } from 'events';
+import { monitorEventLoopDelay } from 'perf_hooks';
 import { v4 as uuidv4 } from 'uuid';
 import log from '../../shared/logger';
 import {
@@ -31,6 +32,8 @@ import {
   getChunkSizeForFile,
 } from '../../shared/constants';
 import { BufferPool } from './BufferPool';
+import { ConnectionPool } from './ConnectionPool';
+import { validateRelativePath, isPathInsideBase, assertNoSymlinksInPath } from '../../shared/pathValidation';
 
 interface ActiveConnection {
   socket: tls.TLSSocket | net.Socket;
@@ -53,18 +56,11 @@ const deflateRawAsync = promisify(deflateRaw);
 const inflateRawAsync = promisify(inflateRaw);
 
 function sanitizeRelativePath(unsafePath: string): string {
-  // Reject absolute paths, UNC paths, and Windows device names
-  if (
-    /^(?:[a-zA-Z]:\\|\/|\\\\)/.test(unsafePath) || 
-    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(path.basename(unsafePath)) ||
-    unsafePath.includes('..') ||
-    unsafePath.includes('~/') ||
-    unsafePath.includes('%USERPROFILE%')
-  ) {
-    return path.basename(unsafePath).replace(/[\/\\]/g, '_');
+  const validated = validateRelativePath(unsafePath);
+  if (!validated) {
+    throw new Error(`Invalid relative path rejected: ${unsafePath}`);
   }
-
-  return unsafePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return validated;
 }
 
 interface PersistedTransferState {
@@ -103,6 +99,13 @@ export class TransferService extends EventEmitter {
   private serverReady: Promise<void>;
   private fileService: FileService;
   private connections: Map<string, ActiveConnection> = new Map();
+  private connectionPool = new ConnectionPool();
+  private sessionSockets: Map<string, {
+    socket: tls.TLSSocket | net.Socket;
+    host: string;
+    port: number;
+    detach: () => void;
+  }> = new Map();
   private pendingTransfers: Map<string, { transfer: IncomingTransfer, socket: net.Socket }> = new Map();
   private bufferPool = new BufferPool();
   private pendingIncomingTransfers: Map<string, IncomingTransfer> = new Map();
@@ -125,10 +128,14 @@ export class TransferService extends EventEmitter {
   // Sessions are processed one-at-a-time to avoid simultaneous reconnect races.
   private sendQueue: string[] = [];
   private sendQueueRunning = false;
+  private lastProgressEmitAt: Map<string, number> = new Map();
+  private lastEmittedStatus: Map<string, string> = new Map();
+  private eventLoopMonitor = monitorEventLoopDelay({ resolution: 20 });
 
   constructor(fileService: FileService) {
     super();
     this.fileService = fileService;
+    this.eventLoopMonitor.enable();
     this.loadPersistedSessions();
     this.serverReady = this.startServer();
   }
@@ -408,21 +415,14 @@ export class TransferService extends EventEmitter {
     });
   }
 
-  private handleConnection(socket: tls.TLSSocket | net.Socket): void {
-    const remoteAddress = socketAddress(socket);
-    log.info(`[TRACE] ENTER handleConnection ${remoteAddress}`);
-    log.info(`[TRACE] INCOMING TLS CONNECTION ${remoteAddress}`);
-    socket.setKeepAlive(true, TCP_KEEPALIVE);
-    // Socket Buffer Optimization: tune kernel send/recv buffers and set a
-    // generous stream highWaterMark so Node doesn't fragment large writes.
-    try { (socket as any).setNoDelay(true); } catch {}
-    try { (socket as any).setSendBufferSize?.(4 * 1024 * 1024); } catch {}
-    try { (socket as any).setRecvBufferSize?.(4 * 1024 * 1024); } catch {}
-    (socket as any)._writableState && ((socket as any)._writableState.highWaterMark = 4 * 1024 * 1024);
-
+  private attachFrameReader(
+    socket: tls.TLSSocket | net.Socket,
+    onMessage: (message: any) => Promise<void>,
+    onError: (err: unknown) => void,
+  ): () => void {
     let buffer = Buffer.alloc(0);
 
-    socket.on('data', async (data) => {
+    const onData = async (data: Buffer) => {
       buffer = Buffer.concat([buffer, data]);
 
       while (buffer.length >= 4) {
@@ -438,18 +438,116 @@ export class TransferService extends EventEmitter {
 
         try {
           const message = decodeFrame(messageData);
-          const messageLog = message.type === 'chunk' || message.type === 'ack'
-            ? log.debug.bind(log)
-            : log.info.bind(log);
-          messageLog(`[TRACE] RECEIVER MESSAGE ${message.type} START session=${message.sessionId || 'unknown'}`);
-          await this.handleMessage(socket, message);
-          messageLog(`[TRACE] RECEIVER MESSAGE ${message.type} SUCCESS session=${message.sessionId || 'unknown'}`);
+          await onMessage(message);
         } catch (err) {
-          log.error(`[TRACE] RECEIVER MESSAGE ERROR ${remoteAddress}:\n${errorDetails(err)}`);
-          socket.destroy(err instanceof Error ? err : new Error(String(err)));
+          onError(err);
+          return;
         }
       }
+    };
+
+    socket.on('data', onData);
+    return () => {
+      socket.off('data', onData);
+      buffer = Buffer.alloc(0);
+    };
+  }
+
+  private attachSessionSocket(
+    session: TransferSession,
+    socket: tls.TLSSocket,
+    host: string,
+    port: number,
+    onUnexpectedClose?: (reason: string) => void,
+  ): void {
+    this.releaseSessionSocket(session.id, false);
+
+    const detachFrames = this.attachFrameReader(
+      socket,
+      async (message) => {
+        await this.handleMessage(socket, message);
+      },
+      (err) => {
+        log.error(`[TRACE] SENDER MESSAGE ERROR session=${session.id}:\n${errorDetails(err)}`);
+        this.releaseSessionSocket(session.id, false);
+        onUnexpectedClose?.(err instanceof Error ? err.message : String(err));
+      },
+    );
+
+    const onError = (err: Error) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      log.error(`[TRACE] SOCKET ERROR ${host}:${port}${code ? ` (${code})` : ''}:\n${errorDetails(err)}`);
+      this.releaseSessionSocket(session.id, false);
+      onUnexpectedClose?.(err.message);
+    };
+
+    const onClose = (hadError: boolean) => {
+      log.info(`[TRACE] SOCKET CLOSE session=${session.id} hadError=${hadError}`);
+      const existing = this.sessionSockets.get(session.id);
+      if (existing && existing.socket === socket) {
+        this.sessionSockets.delete(session.id);
+        detachFrames();
+        socket.off('error', onError);
+        socket.off('close', onClose);
+        this.connectionPool.destroy(socket);
+      }
+      onUnexpectedClose?.('Connection closed');
+    };
+
+    socket.on('error', onError);
+    socket.on('close', onClose);
+
+    this.sessionSockets.set(session.id, {
+      socket,
+      host,
+      port,
+      detach: () => {
+        detachFrames();
+        socket.off('error', onError);
+        socket.off('close', onClose);
+      },
     });
+  }
+
+  private releaseSessionSocket(sessionId: string, reusable: boolean): void {
+    const entry = this.sessionSockets.get(sessionId);
+    if (!entry) return;
+    this.sessionSockets.delete(sessionId);
+    entry.detach();
+    if (reusable) {
+      this.connectionPool.release(entry.socket, entry.host, entry.port);
+    } else {
+      this.connectionPool.destroy(entry.socket);
+    }
+  }
+
+  private handleConnection(socket: tls.TLSSocket | net.Socket): void {
+    const remoteAddress = socketAddress(socket);
+    log.info(`[TRACE] ENTER handleConnection ${remoteAddress}`);
+    log.info(`[TRACE] INCOMING TLS CONNECTION ${remoteAddress}`);
+    socket.setKeepAlive(true, TCP_KEEPALIVE);
+    // Socket Buffer Optimization: tune kernel send/recv buffers and set a
+    // generous stream highWaterMark so Node doesn't fragment large writes.
+    try { (socket as any).setNoDelay(true); } catch { }
+    try { (socket as any).setSendBufferSize?.(4 * 1024 * 1024); } catch { }
+    try { (socket as any).setRecvBufferSize?.(4 * 1024 * 1024); } catch { }
+    (socket as any)._writableState && ((socket as any)._writableState.highWaterMark = 4 * 1024 * 1024);
+
+    this.attachFrameReader(
+      socket,
+      async (message) => {
+        const messageLog = message.type === 'chunk' || message.type === 'ack'
+          ? log.debug.bind(log)
+          : log.info.bind(log);
+        messageLog(`[TRACE] RECEIVER MESSAGE ${message.type} START session=${message.sessionId || 'unknown'}`);
+        await this.handleMessage(socket, message);
+        messageLog(`[TRACE] RECEIVER MESSAGE ${message.type} SUCCESS session=${message.sessionId || 'unknown'}`);
+      },
+      (err) => {
+        log.error(`[TRACE] RECEIVER MESSAGE ERROR ${remoteAddress}:\n${errorDetails(err)}`);
+        socket.destroy(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
 
     socket.on('close', (hadError) => {
       log.info(`[TRACE] RECEIVER SOCKET CLOSE ${remoteAddress} hadError=${hadError}`);
@@ -468,6 +566,12 @@ export class TransferService extends EventEmitter {
       : log.info.bind(log);
     messageLog(`[TRACE] ENTER handleMessage type=${message.type} session=${message.sessionId || 'unknown'}`);
     switch (message.type) {
+      case 'ping':
+        this.sendMessage(socket, {
+          type: 'pong',
+          deviceId: this.localDeviceId,
+        });
+        break;
       case 'request':
         await this.handleTransferRequest(socket, message);
         break;
@@ -511,6 +615,29 @@ export class TransferService extends EventEmitter {
   private async handleTransferRequest(socket: net.Socket, message: any): Promise<void> {
     const { sessionId, deviceId, deviceName, files, totalSize } = message;
 
+    if (!Array.isArray(files)) {
+      log.warn(`[RECV_REQUEST] Rejected transfer request ${sessionId} due to invalid files payload`);
+      this.sendMessage(socket, { type: 'reject', sessionId });
+      return;
+    }
+
+    const seenPaths = new Set<string>();
+    for (const f of files) {
+      const validPath = validateRelativePath(f?.name);
+      if (!validPath) {
+        log.warn(`[RECV_REQUEST] Rejected transfer request ${sessionId} due to invalid file path`);
+        this.sendMessage(socket, { type: 'reject', sessionId });
+        return;
+      }
+      const dedupeKey = process.platform === 'win32' ? validPath.toLowerCase() : validPath;
+      if (seenPaths.has(dedupeKey)) {
+        log.warn(`[RECV_REQUEST] Rejected transfer request ${sessionId} due to duplicate path: ${validPath}`);
+        this.sendMessage(socket, { type: 'reject', sessionId });
+        return;
+      }
+      seenPaths.add(dedupeKey);
+    }
+
     log.info(`[TRACE] ENTER handleTransferRequest session=${sessionId}`);
     log.info(`[RECV_REQUEST] Transfer request from ${deviceName}: sessionId=${sessionId}, ${files.length} files, ${totalSize} bytes, socketDestroyed=${socket.destroyed}`);
 
@@ -536,31 +663,31 @@ export class TransferService extends EventEmitter {
     if (!session) return;
 
     if (Array.isArray(message.skippedFiles)) {
-       (session as any).fileProgress = (session as any).fileProgress || {};
-       for (const fileId of message.skippedFiles) {
-          const file = session.files.find(f => f.id === fileId);
-          if (file) {
-             (session as any).fileProgress[fileId] = {
-                transferred: file.size,
-                completed: true
-             };
-             log.info(`[WORKSPACE_SYNC] Sender skipping identical file: ${file.name}`);
-          }
-       }
+      (session as any).fileProgress = (session as any).fileProgress || {};
+      for (const fileId of message.skippedFiles) {
+        const file = session.files.find(f => f.id === fileId);
+        if (file) {
+          (session as any).fileProgress[fileId] = {
+            transferred: file.size,
+            completed: true
+          };
+          log.info(`[WORKSPACE_SYNC] Sender skipping identical file: ${file.name}`);
+        }
+      }
     }
 
     log.info(`[RECV_ACCEPT] Session status was '${session.status}', changing to 'transferring'`);
     session.status = 'transferring';
     session.error = undefined;
     this.emitSessionUpdate(session);
-    
+
     const allCompleted = session.files.every(f => (session as any).fileProgress?.[f.id]?.completed);
     if (allCompleted) {
-       session.status = 'completed';
-       session.completedAt = Date.now();
-       this.persistSessionsSoon();
-       this.emit('session-completed', session);
-       return;
+      session.status = 'completed';
+      session.completedAt = Date.now();
+      this.persistSessionsSoon();
+      this.emit('session-completed', session);
+      return;
     }
 
     await this.startSendingChunks(session, socket);
@@ -668,9 +795,10 @@ export class TransferService extends EventEmitter {
     for (const [key, connection] of this.connections) {
       if (connection.sessionId !== sessionId) continue;
       if (connection.timeout) clearTimeout(connection.timeout);
-      if (!connection.socket.destroyed) connection.socket.destroy();
+      if (!connection.socket.destroyed) this.connectionPool.destroy(connection.socket);
       this.connections.delete(key);
     }
+    this.releaseSessionSocket(sessionId, false);
   }
 
   private getContiguousChunkIndex(session: TransferSession, fileId: string): number {
@@ -692,7 +820,8 @@ export class TransferService extends EventEmitter {
 
     session.status = 'declined';
     this.emitSessionUpdate(session);
-    socket.end();
+    this.releaseSessionSocket(session.id, false);
+    if (!socket.destroyed) socket.end();
   }
 
   private async handleChunk(socket: net.Socket, message: any): Promise<void> {
@@ -856,7 +985,7 @@ export class TransferService extends EventEmitter {
       this.connections.delete(connectionKey);
     }
     this.recordChunkAck(session, socket, message);
-    
+
     const activeFilesMap = (session as any).activeFiles;
     if (activeFilesMap) {
       const af = activeFilesMap.get(message.fileId);
@@ -865,7 +994,7 @@ export class TransferService extends EventEmitter {
         af.acknowledged.add(message.chunkIndex);
       }
     }
-    
+
     const resumeState = this.getFileResumeState(session, message.fileId);
     resumeState.acknowledgedChunks.add(message.chunkIndex);
     resumeState.contiguousBytes = this.updateContiguousBytes(session, message.fileId);
@@ -905,7 +1034,7 @@ export class TransferService extends EventEmitter {
       this.writeHandles.delete(key);
       verifiedPath = (session as any).filePaths?.[fileId];
     }
-    
+
     if (verifiedPath && !fileInfo.isDirectory) {
       const isValid = await this.fileService.verifyFileChecksum(verifiedPath, checksum);
       if (!isValid) {
@@ -1026,7 +1155,14 @@ export class TransferService extends EventEmitter {
     resumeState.completed = true;
     (session as any).fileProgress = (session as any).fileProgress || {};
     const file = session.files.find(item => item.id === message.fileId);
+    let readHandleToClose: fs.promises.FileHandle | undefined;
     if (file) {
+      if (file.path) {
+        readHandleToClose = this.fileHandles.get(file.path);
+        if (readHandleToClose) {
+          this.fileHandles.delete(file.path);
+        }
+      }
       (session as any).fileProgress[message.fileId] = {
         transferred: file.size,
         completed: true,
@@ -1039,11 +1175,16 @@ export class TransferService extends EventEmitter {
     }
     this.updateActiveFiles(session);
 
+    if (readHandleToClose) {
+      await readHandleToClose.close().catch(() => {});
+    }
+
     if (!activeFilesMap || activeFilesMap.size === 0) {
       const anyIncomplete = session.files.some(f => !(session as any).fileProgress?.[f.id]?.completed);
       if (!anyIncomplete) {
         session.status = 'completed';
         session.completedAt = Date.now();
+        this.releaseSessionSocket(session.id, true);
         this.persistSessionsSoon();
         this.emit('session-completed', session);
         return;
@@ -1131,7 +1272,11 @@ export class TransferService extends EventEmitter {
     const isResume = Boolean(persistedPath && fs.existsSync(persistedPath));
     const sanitizedName = sanitizeRelativePath(fileInfo.name);
     let filePath = persistedPath || path.join(downloadPath, sanitizedName);
-    
+    if (!isPathInsideBase(downloadPath, filePath)) {
+      throw new Error(`Resolved path escapes download directory: ${fileInfo.name}`);
+    }
+    await assertNoSymlinksInPath(downloadPath, filePath);
+
     // Only get unique file path if it's not a resume and not a directory
     if (!isResume && !fileInfo.isDirectory) {
       filePath = await this.fileService.getUniqueFilePath(filePath);
@@ -1328,7 +1473,7 @@ export class TransferService extends EventEmitter {
       await new Promise<void>(resolve => setTimeout(resolve, delay));
     };
     const next = this.bandwidthTail.then(run, run);
-    this.bandwidthTail = next.catch(() => {});
+    this.bandwidthTail = next.catch(() => { });
     return next;
   }
 
@@ -1356,9 +1501,9 @@ export class TransferService extends EventEmitter {
       const candidates = af.chunks
         .filter((chunk: ChunkInfo) => !af.acknowledged.has(chunk.index) && !af.inFlight.has(chunk.index));
       for (const chunk of candidates) {
-         if (totalPrefetched >= readAheadLimit) return;
-         this.readChunkAhead(af.file, chunk);
-         totalPrefetched++;
+        if (totalPrefetched >= readAheadLimit) return;
+        this.readChunkAhead(af.file, chunk);
+        totalPrefetched++;
       }
     }
   }
@@ -1367,9 +1512,9 @@ export class TransferService extends EventEmitter {
     this.updateActiveFiles(session);
     let totalInFlight = 0;
     if ((session as any).activeFiles) {
-       for (const af of (session as any).activeFiles.values()) {
-          totalInFlight += af.inFlight.size;
-       }
+      for (const af of (session as any).activeFiles.values()) {
+        totalInFlight += af.inFlight.size;
+      }
     }
 
     while (
@@ -1381,12 +1526,12 @@ export class TransferService extends EventEmitter {
       const previousInFlight = totalInFlight;
       await this.sendNextChunk(session, socket);
       this.prefetchChunks(session);
-      
+
       totalInFlight = 0;
       if ((session as any).activeFiles) {
-         for (const af of (session as any).activeFiles.values()) {
-            totalInFlight += af.inFlight.size;
-         }
+        for (const af of (session as any).activeFiles.values()) {
+          totalInFlight += af.inFlight.size;
+        }
       }
       if (totalInFlight === previousInFlight) break;
     }
@@ -1412,19 +1557,26 @@ export class TransferService extends EventEmitter {
 
     if (!unacknowledged) {
       for (const af of activeFilesMap.values()) {
-        const fullyDispatched = af.chunks.length === 0 || af.chunks.every((c: ChunkInfo) => af.acknowledged.has(c.index) || af.inFlight.has(c.index));
-        if (fullyDispatched) {
+        const fullyAcknowledged = af.chunks.length === 0 || af.chunks.every((c: ChunkInfo) => af.acknowledged.has(c.index));
+        if (fullyAcknowledged) {
           const completionKey = `${session.id}:${af.file.id}`;
           if (!this.awaitingComplete.has(completionKey)) {
-            const fileChecksum = await this.fileService.calculateFileChecksum(af.file.path);
             this.awaitingComplete.add(completionKey);
-            this.sendMessage(socket, {
-              type: 'complete',
-              sessionId: session.id,
-              fileId: af.file.id,
-              checksum: fileChecksum,
-            });
-            this.emitSessionUpdate(session);
+            try {
+              const fileChecksum = af.file.isDirectory
+                ? ''
+                : await this.fileService.calculateFileChecksum(af.file.path);
+              this.sendMessage(socket, {
+                type: 'complete',
+                sessionId: session.id,
+                fileId: af.file.id,
+                checksum: fileChecksum,
+              });
+              this.emitSessionUpdate(session);
+            } catch (err) {
+              this.awaitingComplete.delete(completionKey);
+              throw err;
+            }
             return;
           }
         }
@@ -1511,7 +1663,7 @@ export class TransferService extends EventEmitter {
 
     const now = Date.now();
     if (session.speedHistory.length === 0 ||
-        now - session.speedHistory[session.speedHistory.length - 1].timestamp >= 500) {
+      now - session.speedHistory[session.speedHistory.length - 1].timestamp >= 500) {
       session.speedHistory.push({
         timestamp: now,
         bytesPerSecond: session.speed,
@@ -1554,7 +1706,7 @@ export class TransferService extends EventEmitter {
       data: chunkData,
       checksum,
     });
-    
+
     if (chunkData.byteOffset === 0 && chunkData.byteLength === chunkData.buffer.byteLength) {
       this.bufferPool.release(chunkData);
     } else {
@@ -1631,7 +1783,19 @@ export class TransferService extends EventEmitter {
 
   private emitSessionUpdate(session: TransferSession): void {
     this.persistSessionsSoon();
-    this.emit('session-updated', session);
+
+    const now = Date.now();
+    const prevStatus = this.lastEmittedStatus.get(session.id);
+    const lastEmit = this.lastProgressEmitAt.get(session.id) || 0;
+    const statusChanged = prevStatus !== session.status;
+
+    // Cap in-flight progress broadcasts to ~6.6/sec (150ms) so per-chunk WebSocket
+    // serialization doesn't burn CPU, while always emitting state transitions immediately.
+    if (statusChanged || session.status !== 'transferring' || now - lastEmit >= 150) {
+      this.lastEmittedStatus.set(session.id, session.status);
+      this.lastProgressEmitAt.set(session.id, now);
+      this.emit('session-updated', session);
+    }
   }
 
   private sortFilesByPriority(files: FileInfo[]): FileInfo[] {
@@ -1696,34 +1860,27 @@ export class TransferService extends EventEmitter {
 
       const addresses = (device as any).addresses || [];
 
-      const attemptConnection = (addressIndex: number) => {
-        if (addressIndex >= addresses.length) {
-          log.error(`[TRACE] ALL CONNECTION ATTEMPTS FAILED session=${sessionId}`);
-          session.status = 'failed';
-          session.error = 'Failed to connect to any available address';
-          this.emitSessionUpdate(session);
-          return;
-        }
+      void (async () => {
+        try {
+          const { socket, host, port: connectedPort, reused } = await this.connectionPool.acquireFromAddresses(
+            addresses,
+            port,
+            5000,
+          );
 
-        const currentIp = addresses[addressIndex];
-        log.info(`[TRACE] OPEN SOCKET START ${currentIp}:${port} (Attempt ${addressIndex + 1}/${addresses.length})`);
+          if (['cancelled', 'failed', 'declined', 'completed'].includes(session.status)) {
+            this.connectionPool.release(socket, host, connectedPort);
+            return;
+          }
 
-        const options: tls.ConnectionOptions = {
-          host: currentIp,
-          port,
-          rejectUnauthorized: false,
-        };
+          session.deviceIp = host;
+          this.attachSessionSocket(session, socket, host, connectedPort, (reason) => {
+            if (session.status === 'transferring' || session.status === 'connecting') {
+              this.scheduleReconnect(session, reason);
+            }
+          });
 
-        const socket = tls.connect(options);
-        socket.setKeepAlive(true, TCP_KEEPALIVE);
-
-        socket.on('connect', () => {
-          log.info(`[TRACE] TCP CONNECTED ${currentIp}:${port}`);
-        });
-
-        socket.on('secureConnect', () => {
-          socket.setTimeout(0);
-          log.info(`[TRACE] TLS CONNECTED ${currentIp}:${port}`);
+          log.info(`[TRACE] ${reused ? 'POOLED' : 'NEW'} TLS READY ${host}:${connectedPort} session=${sessionId}`);
           session.status = 'connecting';
           this.emitSessionUpdate(session);
 
@@ -1737,61 +1894,13 @@ export class TransferService extends EventEmitter {
             totalSize,
           });
           log.info(`[TRACE] HELLO/METADATA QUEUED session=${sessionId}`);
-        });
-
-        let handledError = false;
-
-        socket.setTimeout(5000, () => {
-          if (handledError) return;
-          handledError = true;
-          log.error(`[TRACE] CONNECT TIMEOUT ${currentIp}:${port}`);
-          socket.destroy();
-          attemptConnection(addressIndex + 1);
-        });
-
-        let buffer = Buffer.alloc(0);
-        socket.on('data', async (data) => {
-          buffer = Buffer.concat([buffer, data]);
-          while (buffer.length >= 4) {
-            const messageLength = buffer.readUInt32BE(0);
-            if (messageLength > MAX_TRANSFER_FRAME_SIZE) {
-              socket.destroy(new Error(`Transfer frame exceeds ${MAX_TRANSFER_FRAME_SIZE} bytes`));
-              return;
-            }
-            if (buffer.length < 4 + messageLength) break;
-            const messageData = buffer.slice(4, 4 + messageLength);
-            buffer = buffer.slice(4 + messageLength);
-            try {
-              const message = decodeFrame(messageData);
-              await this.handleMessage(socket, message);
-            } catch (err) {
-              log.error(`[TRACE] SENDER MESSAGE ERROR session=${sessionId}:\n${errorDetails(err)}`);
-              socket.destroy(err instanceof Error ? err : new Error(String(err)));
-            }
-          }
-        });
-
-        socket.on('error', (err) => {
-          if (handledError) return;
-          handledError = true;
-          const code = (err as NodeJS.ErrnoException).code;
-          log.error(`[TRACE] SOCKET ERROR ${currentIp}:${port}${code ? ` (${code})` : ''}:\n${errorDetails(err)}`);
-          socket.destroy();
-          attemptConnection(addressIndex + 1);
-        });
-
-        socket.on('close', (hadError) => {
-          log.info(`[TRACE] SOCKET CLOSE session=${sessionId} hadError=${hadError}`);
-          if (!['completed', 'cancelled', 'declined', 'failed', 'transferring'].includes(session.status)) {
-            if (!handledError) {
-              handledError = true;
-              attemptConnection(addressIndex + 1);
-            }
-          }
-        });
-      };
-
-      attemptConnection(0);
+        } catch (err) {
+          log.error(`[TRACE] ALL CONNECTION ATTEMPTS FAILED session=${sessionId}: ${errorDetails(err)}`);
+          session.status = 'failed';
+          session.error = 'Failed to connect to any available address';
+          this.emitSessionUpdate(session);
+        }
+      })();
 
       log.info(`[TRACE] EXIT createSession session=${sessionId} socket-opening`);
     }
@@ -1851,9 +1960,9 @@ export class TransferService extends EventEmitter {
     const filePaths: any = {};
 
     for (const file of incoming.files) {
-      const sanitizedName = file.name.replace(/^(\.\.(\/|\\|$))+/, '');
+      const sanitizedName = sanitizeRelativePath(file.name);
       const candidatePath = path.join(downloadPath, sanitizedName);
-      
+
       let skip = false;
       try {
         const stats = await fs.promises.stat(candidatePath);
@@ -1874,6 +1983,21 @@ export class TransferService extends EventEmitter {
       }
     }
 
+    if (typeof (fs.promises as any).statfs === 'function') {
+      try {
+        const fsStats = await (fs.promises as any).statfs(downloadPath);
+        const freeBytes = BigInt(fsStats.bavail) * BigInt(fsStats.bsize);
+        const requiredBytes = BigInt(incoming.totalSize) + BigInt(100 * 1024 * 1024);
+        if (freeBytes < requiredBytes) {
+          throw new Error('Insufficient disk space in download directory');
+        }
+      } catch (err: any) {
+        if (err?.message?.includes('Insufficient disk space')) {
+          throw err;
+        }
+      }
+    }
+
     (session as any).downloadPath = downloadPath;
     (session as any).fileProgress = fileProgress;
     (session as any).filePaths = filePaths;
@@ -1888,12 +2012,12 @@ export class TransferService extends EventEmitter {
       sessionId,
       skippedFiles,
     });
-    
+
     if (skippedFiles.length === incoming.files.length) {
-       session.status = 'completed';
-       session.completedAt = Date.now();
-       this.persistSessionsSoon();
-       this.emit('session-completed', session);
+      session.status = 'completed';
+      session.completedAt = Date.now();
+      this.persistSessionsSoon();
+      this.emit('session-completed', session);
     }
 
     log.info(`[TRACE] EXIT acceptSession session=${sessionId}`);
@@ -1938,6 +2062,16 @@ export class TransferService extends EventEmitter {
       }
     }
 
+    for (const file of session.files) {
+      if (file.path) {
+        const readHandle = this.fileHandles.get(file.path);
+        if (readHandle) {
+          this.fileHandles.delete(file.path);
+          await readHandle.close().catch(() => { });
+        }
+      }
+    }
+
     this.emitSessionUpdate(session);
     log.info(`Cancelled transfer session ${sessionId}`);
   }
@@ -1947,6 +2081,7 @@ export class TransferService extends EventEmitter {
     if (!session) return;
 
     session.status = 'paused';
+    this.clearSessionConnections(sessionId);
     this.emitSessionUpdate(session);
     log.info(`Paused transfer session ${sessionId}`);
   }
@@ -2024,7 +2159,20 @@ export class TransferService extends EventEmitter {
     }, delay);
   }
 
+  getConnectionPoolDiagnostics() {
+    return this.connectionPool.getDiagnostics();
+  }
+
+  getEventLoopLagDiagnostics() {
+    return {
+      p50Ms: Number((this.eventLoopMonitor.percentile(50) / 1e6).toFixed(2)),
+      p99Ms: Number((this.eventLoopMonitor.percentile(99) / 1e6).toFixed(2)),
+      maxMs: Number((this.eventLoopMonitor.max / 1e6).toFixed(2)),
+    };
+  }
+
   handleNetworkChange(newIp?: string): void {
+    this.connectionPool.evictAllIdle();
     const activeSessions = this.sessions.values();
 
     for (const session of activeSessions) {
@@ -2055,69 +2203,37 @@ export class TransferService extends EventEmitter {
     try {
       log.info(`Attempting to reconnect session ${session.id}`);
 
-      const options: tls.ConnectionOptions = {
-        host: session.deviceIp,
-        port: (session as any).devicePort || TRANSFER_PORT,
-        rejectUnauthorized: false,
-      };
+      const port = (session as any).devicePort || TRANSFER_PORT;
+      const { socket, host, port: connectedPort } = await this.connectionPool.acquire(
+        session.deviceIp,
+        port,
+        10000,
+      );
 
-      const socket = tls.connect(options);
-      socket.setKeepAlive(true, TCP_KEEPALIVE);
-      socket.once('secureConnect', () => {
-        log.info(`Reconnected for session ${session.id}`);
-
-        const fileIndex = (session as any).currentFileIndex || 0;
-        const fileId = session.files[fileIndex]?.id;
-        const resumeState = fileId ? this.getFileResumeState(session, fileId) : null;
-        this.sendMessage(socket, {
-          type: 'resume',
-          sessionId: session.id,
-          fileId,
-          fileIndex,
-          lastAcknowledgedByte: resumeState?.contiguousBytes || session.lastAcknowledgedByte,
-          lastAcknowledgedChunk: fileId ? this.getContiguousChunkIndex(session, fileId) : -1,
-        });
-      });
-
-      let buffer = Buffer.alloc(0);
-      socket.on('data', async (data) => {
-        buffer = Buffer.concat([buffer, data]);
-        while (buffer.length >= 4) {
-          const messageLength = buffer.readUInt32BE(0);
-          if (messageLength > MAX_TRANSFER_FRAME_SIZE) {
-            socket.destroy(new Error(`Transfer frame exceeds ${MAX_TRANSFER_FRAME_SIZE} bytes`));
-            return;
-          }
-          if (buffer.length < 4 + messageLength) break;
-
-          const messageData = buffer.slice(4, 4 + messageLength);
-          buffer = buffer.slice(4 + messageLength);
-          try {
-            await this.handleMessage(socket, decodeFrame(messageData));
-          } catch (err) {
-            log.error(`Resume message failed for session ${session.id}:\n${errorDetails(err)}`);
-            socket.destroy(err instanceof Error ? err : new Error(String(err)));
-          }
-        }
-      });
-
-      socket.setTimeout(10000, () => {
-        socket.destroy(new Error(`Resume connection timed out for session ${session.id}`));
-      });
-
-      socket.on('error', (err) => {
-        log.warn(`Reconnect attempt failed for session ${session.id}:`, err);
+      if (session.status !== 'reconnecting') {
         reconnectState.inFlight = false;
-        if (session.status === 'reconnecting') {
-          this.scheduleReconnect(session, err.message);
+        this.connectionPool.release(socket, host, connectedPort);
+        return;
+      }
+
+      log.info(`Reconnected for session ${session.id}`);
+      this.attachSessionSocket(session, socket, host, connectedPort, (reason) => {
+        reconnectState.inFlight = false;
+        if (session.status === 'reconnecting' || session.status === 'transferring') {
+          this.scheduleReconnect(session, reason);
         }
       });
 
-      socket.on('close', () => {
-        reconnectState.inFlight = false;
-        if (session.status === 'reconnecting') {
-          this.scheduleReconnect(session, 'Connection closed while resuming');
-        }
+      const fileIndex = (session as any).currentFileIndex || 0;
+      const fileId = session.files[fileIndex]?.id;
+      const resumeState = fileId ? this.getFileResumeState(session, fileId) : null;
+      this.sendMessage(socket, {
+        type: 'resume',
+        sessionId: session.id,
+        fileId,
+        fileIndex,
+        lastAcknowledgedByte: resumeState?.contiguousBytes || session.lastAcknowledgedByte,
+        lastAcknowledgedChunk: fileId ? this.getContiguousChunkIndex(session, fileId) : -1,
       });
 
     } catch (err) {
@@ -2131,6 +2247,9 @@ export class TransferService extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.eventLoopMonitor.disable();
+    this.lastProgressEmitAt.clear();
+    this.lastEmittedStatus.clear();
     for (const session of this.sessions.values()) {
       if (['pending', 'connecting', 'transferring', 'paused'].includes(session.status)) {
         session.status = 'reconnecting';
@@ -2148,6 +2267,7 @@ export class TransferService extends EventEmitter {
       if (reconnectState?.timer) clearTimeout(reconnectState.timer);
       this.clearSessionConnections(session.id);
     }
+    this.connectionPool.destroyAll();
     this.reconnects.clear();
     this.awaitingComplete.clear();
     this.chunkReadAhead.clear();

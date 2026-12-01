@@ -12,7 +12,7 @@ import { TransferService } from '../services/transfer';
 import { FileService } from '../services/file';
 import { BenchmarkService } from '../services/benchmark';
 import { networkMonitor } from '../services/network';
-import { uploadManager } from './upload';
+import { validateRelativePath } from '../shared/pathValidation';
 import {
   Device,
   FileInfo,
@@ -24,7 +24,16 @@ import { DEFAULT_APP_SETTINGS } from '../shared/constants';
 import { certificateManager } from '../services/transfer/certificate';
 
 const PORT = parseInt(process.env.PORT || '51236', 10);
+const CONTROL_HOST = process.env.HOST || '127.0.0.1';
 const IS_DEV = process.env.NODE_ENV !== 'production';
+const STREAM_TEMP_DIR = path.join(os.tmpdir(), 'lightningshare-stream');
+const MAX_STREAM_FILES = 10_000;
+const MAX_STREAM_TOTAL_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
+const MAX_CONCURRENT_STREAM_SESSIONS = 4;
+const MIN_FREE_DISK_HEADROOM = 100 * 1024 * 1024; // 100 MB
+const STALE_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+let activeStreamSessions = 0;
 
 let discoveryService: DiscoveryService;
 let transferService: TransferService;
@@ -34,6 +43,102 @@ let benchmarkService: BenchmarkService;
 let settings: AppSettings = { ...DEFAULT_APP_SETTINGS, deviceName: os.hostname() };
 
 const pendingFileData = new Map<string, { resolve: (p: string) => void; reject: (e: Error) => void }>();
+const sessionTempFiles = new Map<string, string[]>();
+
+function isAllowedPort(port: string): boolean {
+  if (port === String(PORT)) return true;
+  if (IS_DEV && port === '5173') return true;
+  return false;
+}
+
+function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+      return false;
+    }
+    return isAllowedPort(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+      return false;
+    }
+    return isAllowedPort(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    // EPERM means the process exists but is owned by another user; ESRCH means it does not exist.
+    return err?.code === 'EPERM';
+  }
+}
+
+async function unlinkTempFiles(paths: string[]): Promise<void> {
+  await Promise.allSettled(
+    paths
+      .filter(Boolean)
+      .map((filePath) => fs.promises.unlink(filePath).catch(() => {})),
+  );
+}
+
+async function cleanupSessionTempFiles(sessionId: string): Promise<void> {
+  const paths = sessionTempFiles.get(sessionId);
+  if (!paths || paths.length === 0) return;
+  sessionTempFiles.delete(sessionId);
+  await unlinkTempFiles(paths);
+  log.debug(`[StreamWS] Cleaned up ${paths.length} temp file(s) for session ${sessionId}`);
+}
+
+async function cleanupStaleStreamTempFiles(): Promise<void> {
+  try {
+    await fs.promises.mkdir(STREAM_TEMP_DIR, { recursive: true });
+    const entries = await fs.promises.readdir(STREAM_TEMP_DIR);
+    if (entries.length === 0) return;
+
+    let swept = 0;
+    const now = Date.now();
+    await Promise.allSettled(
+      entries.map(async (name) => {
+        const fullPath = path.join(STREAM_TEMP_DIR, name);
+        const pidMatch = /^(\d+)-/.exec(name);
+        if (pidMatch) {
+          const ownerPid = parseInt(pidMatch[1], 10);
+          if (ownerPid === process.pid || isProcessAlive(ownerPid)) {
+            return; // Belongs to a live instance; do not delete.
+          }
+        } else {
+          const stat = await fs.promises.stat(fullPath).catch(() => null);
+          if (stat && now - stat.mtimeMs < STALE_TEMP_MAX_AGE_MS) {
+            return;
+          }
+        }
+        await fs.promises.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        swept++;
+      }),
+    );
+    if (swept > 0) {
+      log.info(`[StreamWS] Swept ${swept} stale temp item(s) on startup`);
+    }
+  } catch (err) {
+    log.warn('[StreamWS] Failed to sweep stale temp files:', err);
+  }
+}
 
 async function initializeServices(): Promise<void> {
   fileService = new FileService();
@@ -85,8 +190,28 @@ function broadcastWS(event: string, data: any): void {
   });
 }
 
-function setupWSServer(server: http.Server): void {
-  wss = new WebSocketServer({ server, path: '/ws' });
+function verifyWSClient(
+  info: { origin: string; req: http.IncomingMessage },
+  cb: (res: boolean, code?: number, message?: string) => void,
+): void {
+  const host = info.req.headers.host;
+  if (!isAllowedHost(host)) {
+    log.warn(`[WS] Rejected upgrade from disallowed host: ${host || '(none)'}`);
+    cb(false, 403, 'Forbidden host');
+    return;
+  }
+
+  const origin = info.req.headers.origin || info.origin;
+  if (!isAllowedOrigin(origin)) {
+    log.warn(`[WS] Rejected upgrade from disallowed origin: ${origin || '(none)'}`);
+    cb(false, 403, 'Forbidden origin');
+    return;
+  }
+  cb(true);
+}
+
+function setupWSServer(): WebSocketServer {
+  wss = new WebSocketServer({ noServer: true });
 
   wss.on('connection', (ws) => {
     log.info('WebSocket client connected');
@@ -110,6 +235,8 @@ function setupWSServer(server: http.Server): void {
       log.info('WebSocket client disconnected');
     });
   });
+
+  return wss;
 }
 
 // ---------------------------------------------------------------------------
@@ -138,17 +265,41 @@ interface StreamEntry {
   writeStream: fs.WriteStream | null;
 }
 
-function setupStreamWSServer(server: http.Server): void {
-  const streamWss = new WebSocketServer({ server, path: '/ws-stream' });
+function setupStreamWSServer(): WebSocketServer {
+  const streamWss = new WebSocketServer({ noServer: true });
 
   streamWss.on('connection', (ws) => {
     log.info('[StreamWS] Client connected');
 
+    if (activeStreamSessions >= MAX_CONCURRENT_STREAM_SESSIONS) {
+      log.warn(`[StreamWS] Rejected connection: max concurrent sessions (${MAX_CONCURRENT_STREAM_SESSIONS}) reached`);
+      ws.send(JSON.stringify({ type: 'error', error: 'Too many concurrent upload sessions' }));
+      ws.close();
+      return;
+    }
+
+    activeStreamSessions++;
+    let sessionCounted = true;
     let sessionId: string | null = null;
     let deviceId: string | null = null;
+    let transferStarted = false;
+    let totalDeclaredBytes = 0;
     const entries = new Map<string, StreamEntry>();
+    const seenPaths = new Set<string>();
     const completedFiles: FileInfo[] = [];
-    let currentFileId: string | null = null; // fileId of the currently streaming binary file
+
+    const releaseSessionSlot = () => {
+      if (sessionCounted) {
+        sessionCounted = false;
+        activeStreamSessions = Math.max(0, activeStreamSessions - 1);
+      }
+    };
+
+    const allocateTempPath = (relativePath: string): string => {
+      const rawExt = path.extname(relativePath);
+      const safeExt = rawExt.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 16);
+      return path.join(STREAM_TEMP_DIR, `${process.pid}-${uuidv4()}${safeExt}`);
+    };
 
     const sendJSON = (obj: any) => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -156,7 +307,12 @@ function setupStreamWSServer(server: http.Server): void {
       }
     };
 
-    ws.on('message', async (raw, isBinary) => {
+    let messageChain = Promise.resolve();
+    ws.on('message', (raw, isBinary) => {
+      messageChain = messageChain.then(() => handleStreamMessage(raw, isBinary));
+    });
+
+    const handleStreamMessage = async (raw: any, isBinary: boolean) => {
       try {
         if (isBinary) {
           // Binary chunk frame: [4B fileIdLen][fileIdBytes][4B chunkIndex][payload]
@@ -167,7 +323,6 @@ function setupStreamWSServer(server: http.Server): void {
           if (buf.byteLength < 4 + idLen + 4) return;
 
           const fileId = buf.slice(4, 4 + idLen).toString('utf8');
-          // chunkIndex at offset 4+idLen (not used for write ordering, we append sequentially)
           const payload = buf.slice(4 + idLen + 4);
 
           const entry = entries.get(fileId);
@@ -176,19 +331,40 @@ function setupStreamWSServer(server: http.Server): void {
             return;
           }
 
-          currentFileId = fileId;
+          if (entry.bytesReceived + payload.byteLength > entry.size) {
+            sendJSON({ type: 'error', error: `Received bytes exceed declared size for ${entry.relativePath}` });
+            ws.close();
+            return;
+          }
 
           if (!entry.writeStream) {
-            const tmpDir = path.join(os.tmpdir(), 'lightningshare-stream');
-            await fs.promises.mkdir(tmpDir, { recursive: true });
-            entry.tempPath = path.join(tmpDir, `${fileId}${path.extname(entry.relativePath)}`);
+            await fs.promises.mkdir(STREAM_TEMP_DIR, { recursive: true });
+            entry.tempPath = allocateTempPath(entry.relativePath);
             entry.writeStream = fs.createWriteStream(entry.tempPath, { flags: 'a' });
           }
 
-          await new Promise<void>((resolve, reject) => {
-            entry.writeStream!.write(payload, (err) => err ? reject(err) : resolve());
-          });
+          const canContinue = entry.writeStream.write(payload);
           entry.bytesReceived += payload.byteLength;
+          if (!canContinue) {
+            // Pause WebSocket reads until the disk write stream drains so memory stays bounded.
+            ws.pause();
+            await new Promise<void>((resolve, reject) => {
+              const stream = entry.writeStream!;
+              const onDrain = () => {
+                stream.off('error', onError);
+                resolve();
+              };
+              const onError = (err: Error) => {
+                stream.off('drain', onDrain);
+                reject(err);
+              };
+              stream.once('drain', onDrain);
+              stream.once('error', onError);
+            });
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.resume();
+            }
+          }
           return;
         }
 
@@ -204,10 +380,64 @@ function setupStreamWSServer(server: http.Server): void {
         }
 
         if (msg.type === 'manifest-entry') {
+          if (entries.size >= MAX_STREAM_FILES) {
+            sendJSON({ type: 'error', error: `File count exceeds limit (${MAX_STREAM_FILES})` });
+            ws.close();
+            return;
+          }
+
+          const declaredSize = Number(msg.size);
+          if (!Number.isFinite(declaredSize) || declaredSize < 0) {
+            sendJSON({ type: 'error', error: 'Invalid file size in manifest' });
+            ws.close();
+            return;
+          }
+
+          if (totalDeclaredBytes + declaredSize > MAX_STREAM_TOTAL_BYTES) {
+            sendJSON({ type: 'error', error: 'Total upload size exceeds limit' });
+            ws.close();
+            return;
+          }
+
+          const validPath = validateRelativePath(msg.path);
+          if (!validPath) {
+            log.warn(`[StreamWS] Rejected invalid relative path: ${String(msg.path)}`);
+            sendJSON({ type: 'error', error: `Invalid relative path: ${String(msg.path)}` });
+            ws.close();
+            return;
+          }
+
+          const dedupeKey = process.platform === 'win32' ? validPath.toLowerCase() : validPath;
+          if (seenPaths.has(dedupeKey)) {
+            sendJSON({ type: 'error', error: `Duplicate path in manifest: ${validPath}` });
+            ws.close();
+            return;
+          }
+
+          // Check free disk space when statfs is available.
+          if (typeof (fs.promises as any).statfs === 'function') {
+            try {
+              await fs.promises.mkdir(STREAM_TEMP_DIR, { recursive: true });
+              const fsStats = await (fs.promises as any).statfs(STREAM_TEMP_DIR);
+              const freeBytes = BigInt(fsStats.bavail) * BigInt(fsStats.bsize);
+              const requiredBytes = BigInt(totalDeclaredBytes + declaredSize + MIN_FREE_DISK_HEADROOM);
+              if (freeBytes < requiredBytes) {
+                sendJSON({ type: 'error', error: 'Insufficient disk space for upload' });
+                ws.close();
+                return;
+              }
+            } catch {
+              // Ignore statfs errors on unsupported filesystems.
+            }
+          }
+
+          seenPaths.add(dedupeKey);
+          totalDeclaredBytes += declaredSize;
+
           const entry: StreamEntry = {
             fileId: msg.fileId,
-            relativePath: msg.path, // Preserved relative path!
-            size: msg.size,
+            relativePath: validPath,
+            size: declaredSize,
             mtime: msg.mtime,
             ctime: msg.ctime,
             permissions: msg.permissions,
@@ -220,7 +450,7 @@ function setupStreamWSServer(server: http.Server): void {
             writeStream: null,
           };
           entries.set(msg.fileId, entry);
-          log.debug(`[StreamWS] Manifest entry: ${msg.path} (${msg.size} bytes) isDir=${entry.isDirectory}`);
+          log.debug(`[StreamWS] Manifest entry: ${validPath} (${declaredSize} bytes) isDir=${entry.isDirectory}`);
           return;
         }
 
@@ -236,21 +466,31 @@ function setupStreamWSServer(server: http.Server): void {
               resolve();
             }
           });
+          entry.writeStream = null;
+
+          if (!entry.isDirectory && entry.bytesReceived !== entry.size) {
+            log.warn(`[StreamWS] Size mismatch for ${entry.relativePath}: expected ${entry.size}, got ${entry.bytesReceived}`);
+            sendJSON({
+              type: 'error',
+              error: `Size mismatch for ${entry.relativePath}: expected ${entry.size}, received ${entry.bytesReceived}`,
+            });
+            ws.close();
+            return;
+          }
 
           // Handle zero-byte files (no binary frames)
           // Do NOT create temp paths for directories
           if (!entry.tempPath && !entry.isDirectory) {
-            const tmpDir = path.join(os.tmpdir(), 'lightningshare-stream');
-            await fs.promises.mkdir(tmpDir, { recursive: true });
-            entry.tempPath = path.join(tmpDir, `${msg.fileId}${path.extname(entry.relativePath)}`);
+            await fs.promises.mkdir(STREAM_TEMP_DIR, { recursive: true });
+            entry.tempPath = allocateTempPath(entry.relativePath);
             await fs.promises.writeFile(entry.tempPath, Buffer.alloc(0));
           }
 
           const fileInfo: FileInfo = {
             id: entry.fileId,
-            name: entry.relativePath, // BUG FIX: Don't flatten with path.basename()
+            name: entry.relativePath,
             path: entry.tempPath,
-            size: entry.bytesReceived || entry.size,
+            size: entry.bytesReceived,
             isDirectory: entry.isDirectory,
             mimeType: entry.mimeType,
             mtime: entry.mtime,
@@ -282,6 +522,11 @@ function setupStreamWSServer(server: http.Server): void {
               sendJSON({ type: 'error', error: 'Failed to create transfer session' });
               return;
             }
+            const tempPaths = completedFiles.map((f) => f.path).filter(Boolean);
+            if (tempPaths.length > 0) {
+              sessionTempFiles.set(session.id, tempPaths);
+            }
+            transferStarted = true;
             await transferService.startSession(session.id);
             sendJSON({ type: 'transfer-started', sessionId: session.id });
             log.info(`[StreamWS] Transfer session started: ${session.id}`);
@@ -294,19 +539,30 @@ function setupStreamWSServer(server: http.Server): void {
 
       } catch (err) {
         log.error('[StreamWS] Message error:', err);
+        ws.resume();
       }
-    });
+    };
 
     ws.on('close', () => {
+      releaseSessionSlot();
       log.info('[StreamWS] Client disconnected');
-      // Clean up any uncompleted write streams
+      const abandonedPaths: string[] = [];
       for (const entry of entries.values()) {
         if (entry.writeStream) {
           entry.writeStream.destroy();
+          entry.writeStream = null;
         }
+        if (!transferStarted && entry.tempPath) {
+          abandonedPaths.push(entry.tempPath);
+        }
+      }
+      if (abandonedPaths.length > 0) {
+        void unlinkTempFiles(abandonedPaths);
       }
     });
   });
+
+  return streamWss;
 }
 
 
@@ -326,8 +582,21 @@ function createApp(): express.Express {
   app.use(express.json());
 
   app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, X-File-Name, X-File-Size, X-File-Id, X-Mime-Type');
+    if (!isAllowedHost(req.headers.host)) {
+      log.warn(`[HTTP] Rejected request with disallowed Host header: ${req.headers.host || '(none)'}`);
+      return res.status(403).json({ error: 'Forbidden host' });
+    }
+
+    const origin = req.headers.origin;
+    if (origin) {
+      if (!isAllowedOrigin(origin)) {
+        log.warn(`[HTTP] Rejected request from disallowed origin: ${origin}`);
+        return res.status(403).json({ error: 'Forbidden origin' });
+      }
+      res.header('Access-Control-Allow-Origin', origin);
+      res.header('Vary', 'Origin');
+    }
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(200);
@@ -390,6 +659,17 @@ function createApp(): express.Express {
   });
 
   app.get('/api/devices', (_req, res) => {
+    res.json(discoveryService.getDevices());
+  });
+
+  let lastManualRefreshAt = 0;
+  const MANUAL_REFRESH_COOLDOWN_MS = 1500;
+  app.post('/api/devices/refresh', (_req, res) => {
+    const now = Date.now();
+    if (now - lastManualRefreshAt >= MANUAL_REFRESH_COOLDOWN_MS) {
+      lastManualRefreshAt = now;
+      discoveryService.refresh();
+    }
     res.json(discoveryService.getDevices());
   });
 
@@ -473,45 +753,6 @@ function createApp(): express.Express {
       catch { return false; }
     });
     res.json(valid);
-  });
-
-  // --- File upload ---
-  app.post('/api/upload', async (req, res) => {
-    const encodedFileName = req.headers['x-file-name'] as string;
-    let fileName = encodedFileName;
-    try {
-      fileName = decodeURIComponent(encodedFileName || '');
-    } catch {
-      // Keep the raw header for compatibility with older clients.
-    }
-    const fileSize = parseInt(req.headers['x-file-size'] as string, 10);
-    const fileId = (req.headers['x-file-id'] as string) || uuidv4();
-    const mimeType = (req.headers['x-mime-type'] as string) || 'application/octet-stream';
-
-    if (!fileName) {
-      return res.status(400).json({ error: 'Missing X-File-Name header' });
-    }
-
-    const tempPath = uploadManager.getTempPath(fileId, fileName);
-
-    try {
-      await uploadManager.saveUpload(fileId, fileName, req);
-      log.info(`File uploaded: ${fileName} (${fileSize} bytes) -> ${tempPath}`);
-
-      const fileInfo: FileInfo = {
-        id: fileId,
-        name: fileName,
-        path: tempPath,
-        size: fileSize,
-        isDirectory: false,
-        mimeType,
-      };
-
-      res.json(fileInfo);
-    } catch (err) {
-      log.error('Upload failed:', err);
-      res.status(500).json({ error: 'Upload failed' });
-    }
   });
 
   // --- File selection (returns FileInfo from already-uploaded files) ---
@@ -732,6 +973,8 @@ function buildDiagnosticsReport(): any {
     ),
     discovery: discoveryService.getDiagnostics(),
     tls: certificateManager.getDiagnostics(),
+    connectionPool: transferService.getConnectionPoolDiagnostics(),
+    eventLoopLag: transferService.getEventLoopLagDiagnostics(),
     transfers: transferService.getDiagnostics(),
   };
 }
@@ -741,20 +984,29 @@ function setupServiceEventBridge(): void {
     broadcastWS('device-discovered', device);
   });
 
+  discoveryService.on('device-updated', (device: Device) => {
+    broadcastWS('device-discovered', device);
+  });
+
   discoveryService.on('device-left', (deviceId: string) => {
     broadcastWS('device-left', deviceId);
   });
 
   transferService.on('session-updated', (session: TransferSession) => {
     broadcastWS('session-updated', serializeSession(session));
+    if (['cancelled', 'failed', 'declined'].includes(session.status)) {
+      void cleanupSessionTempFiles(session.id);
+    }
   });
 
   transferService.on('session-completed', (session: TransferSession) => {
     broadcastWS('session-completed', serializeSession(session));
+    void cleanupSessionTempFiles(session.id);
   });
 
   transferService.on('session-error', (sessionId: string, error: string) => {
     broadcastWS('session-error', { sessionId, error });
+    void cleanupSessionTempFiles(sessionId);
   });
 
   transferService.on('incoming-transfer', (transfer: IncomingTransfer) => {
@@ -781,6 +1033,7 @@ async function main(): Promise<void> {
     log.error('Unhandled rejection:', reason);
   });
 
+  await cleanupStaleStreamTempFiles();
   await initializeServices();
   setupServiceEventBridge();
   transferService.recoverPersistedSessions();
@@ -788,14 +1041,53 @@ async function main(): Promise<void> {
   const app = createApp();
   const server = http.createServer(app);
 
-  setupWSServer(server);
-  setupStreamWSServer(server);
+  const wsServer = setupWSServer();
+  const streamWsServer = setupStreamWSServer();
+
+  server.on('upgrade', (request, socket, head) => {
+    const host = request.headers.host;
+    if (!isAllowedHost(host)) {
+      log.warn(`[WS] Rejected upgrade from disallowed host: ${host || '(none)'}`);
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const origin = request.headers.origin;
+    if (!isAllowedOrigin(origin)) {
+      log.warn(`[WS] Rejected upgrade from disallowed origin: ${origin || '(none)'}`);
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url || '/', `http://${host}`).pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === '/ws') {
+      wsServer.handleUpgrade(request, socket, head, (ws) => {
+        wsServer.emit('connection', ws, request);
+      });
+    } else if (pathname === '/ws-stream') {
+      streamWsServer.handleUpgrade(request, socket, head, (ws) => {
+        streamWsServer.emit('connection', ws, request);
+      });
+    } else {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+    }
+  });
 
 
-  server.listen(PORT, () => {
-    log.info(`Server listening on http://localhost:${PORT}`);
+  server.listen(PORT, CONTROL_HOST, () => {
+    log.info(`Server listening on http://${CONTROL_HOST}:${PORT}`);
     if (process.env.NODE_ENV !== 'test' && !IS_DEV) {
-      const url = `http://localhost:${PORT}`;
+      const url = `http://127.0.0.1:${PORT}`;
       const cmd = process.platform === 'win32'
         ? `start "" "${url}"`
         : process.platform === 'darwin'

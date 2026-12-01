@@ -1,7 +1,7 @@
 export const DISCOVERY_PORT = 51234;
 export const TRANSFER_PORT = 51235;
-export const DISCOVERY_INTERVAL = 2000;
-export const DISCOVERY_TIMEOUT = 10000;
+export const DISCOVERY_INTERVAL = 2500;
+export const DISCOVERY_TIMEOUT = 15000;
 export const MAX_PACKET_SIZE = 65507;
 // Transfer frames contain a small JSON header plus at most one configured chunk.
 // Rejecting larger frames prevents a peer from forcing unbounded buffer growth.

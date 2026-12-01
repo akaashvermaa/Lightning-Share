@@ -55,7 +55,7 @@ export default function HomePage() {
     setIsRefreshing(true);
     try {
       const [nextDevices, nextServerInfo] = await Promise.all([
-        window.lightningshare.getDevices(),
+        window.lightningshare.refreshDevices(),
         window.lightningshare.getServerInfo(),
       ]);
       useAppStore.getState().setDevices(nextDevices);

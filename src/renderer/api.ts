@@ -97,82 +97,66 @@ async function apiPost<T>(pathSuffix: string, body?: any): Promise<T> {
   return res.json();
 }
 
-function uploadFile(
-  file: File,
-  onProgress: (loaded: number) => void,
-): Promise<FileInfo> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${API_BASE}/api/upload`);
-    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
-    xhr.setRequestHeader('X-File-Size', String(file.size));
-    xhr.setRequestHeader('X-File-Id', crypto.randomUUID());
-    xhr.setRequestHeader('X-Mime-Type', file.type || 'application/octet-stream');
+const WS_STREAM_CHUNK_SIZE = 512 * 1024; // 512 KB
+const WS_STREAM_HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB backpressure threshold
+const WS_STREAM_DRAIN_TIMEOUT_MS = 30_000;
 
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        onProgress(event.loaded);
-      }
-    };
-
-    xhr.onload = () => {
-      if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(`Upload failed: HTTP ${xhr.status}`));
-        return;
-      }
-
-      try {
-        onProgress(file.size);
-        resolve(JSON.parse(xhr.responseText) as FileInfo);
-      } catch (error) {
-        reject(error);
-      }
-    };
-
-    xhr.onerror = () => reject(new Error(`Upload failed for ${file.name}`));
-    xhr.onabort = () => reject(new Error(`Upload cancelled for ${file.name}`));
-    xhr.send(file);
-  });
+async function waitForSocketDrain(ws: WebSocket): Promise<void> {
+  const startedAt = Date.now();
+  while (ws.readyState === WebSocket.OPEN && ws.bufferedAmount > WS_STREAM_HIGH_WATER_MARK) {
+    if (Date.now() - startedAt > WS_STREAM_DRAIN_TIMEOUT_MS) {
+      throw new Error('Timed out waiting for stream WebSocket to drain');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  if (ws.readyState !== WebSocket.OPEN) {
+    throw new Error('Stream WebSocket closed while sending');
+  }
 }
 
-async function uploadFiles(
-  files: File[],
-  onProgress?: UploadProgressCallback,
-): Promise<FileInfo[]> {
-  const loadedByFile = files.map(() => 0);
-  const total = files.reduce((sum, file) => sum + file.size, 0);
+async function streamSingleFile(
+  ws: WebSocket,
+  sessionId: string,
+  entryId: string,
+  normalizedPath: string,
+  file: File,
+): Promise<void> {
+  ws.send(JSON.stringify({
+    type: 'manifest-entry',
+    sessionId,
+    fileId: entryId,
+    path: normalizedPath,
+    size: file.size,
+    mtime: file.lastModified,
+    mimeType: file.type || 'application/octet-stream',
+    isDirectory: false,
+  }));
 
-  const reportProgress = (fileIndex: number) => {
-    const loaded = loadedByFile.reduce((sum, bytes) => sum + bytes, 0);
-    onProgress?.({
-      loaded,
-      total,
-      percentage: total > 0 ? (loaded / total) * 100 : 100,
-      currentFile: fileIndex + 1,
-      totalFiles: files.length,
-      fileName: files[fileIndex].name,
-    });
-  };
+  if (file.size > 0) {
+    const fileIdBytes = new TextEncoder().encode(entryId);
+    let offset = 0;
+    while (offset < file.size) {
+      await waitForSocketDrain(ws);
+      const slice = file.slice(offset, offset + WS_STREAM_CHUNK_SIZE);
+      const buffer = await slice.arrayBuffer();
 
-  onProgress?.({
-    loaded: 0,
-    total,
-    percentage: total > 0 ? 0 : 100,
-    currentFile: 1,
-    totalFiles: files.length,
-    fileName: files[0]?.name || '',
-  });
+      const chunkIndex = Math.floor(offset / WS_STREAM_CHUNK_SIZE);
+      const header = new ArrayBuffer(4 + fileIdBytes.byteLength + 4);
+      const view = new DataView(header);
+      view.setUint32(0, fileIdBytes.byteLength, false);
+      new Uint8Array(header, 4, fileIdBytes.byteLength).set(fileIdBytes);
+      view.setUint32(4 + fileIdBytes.byteLength, chunkIndex, false);
 
-  return Promise.all(files.map((file, index) =>
-    uploadFile(file, (loaded) => {
-      loadedByFile[index] = Math.min(loaded, file.size);
-      reportProgress(index);
-    }).then((fileInfo) => {
-      loadedByFile[index] = file.size;
-      reportProgress(index);
-      return fileInfo;
-    })
-  ));
+      const combined = new Uint8Array(header.byteLength + buffer.byteLength);
+      combined.set(new Uint8Array(header), 0);
+      combined.set(new Uint8Array(buffer), header.byteLength);
+
+      ws.send(combined.buffer);
+      offset += buffer.byteLength;
+    }
+  }
+
+  ws.send(JSON.stringify({ type: 'file-complete', sessionId, fileId: entryId }));
 }
 
 function pickFiles_helper(multiple: boolean): Promise<File[]> {
@@ -286,100 +270,59 @@ async function startStreamingSession(
   sessionId: string,
   files: FileInfo[],
 ): Promise<void> {
-  const CHUNK_SIZE = 512 * 1024; // 512 KB
-
   for (const fileInfo of files) {
     const fileRef = fileInfo.fileRef;
     if (!fileRef) continue;
 
     if (fileInfo.isDirectory) {
+      if (Array.isArray(fileRef)) {
+        // Fallback arrays: either File[] (from webkitdirectory) or { relativePath, file }[] (from webkitGetAsEntry)
+        const normalizedEntries = fileRef
+          .map((item: any) => {
+            if (item instanceof File) {
+              const relPath = ((item as any).webkitRelativePath || item.name).replace(/\\/g, '/');
+              return { relativePath: relPath, file: item };
+            }
+            if (item && item.file instanceof File && typeof item.relativePath === 'string') {
+              return { relativePath: item.relativePath.replace(/\\/g, '/'), file: item.file as File };
+            }
+            return null;
+          })
+          .filter((item): item is { relativePath: string; file: File } => Boolean(item))
+          .sort((a, b) => a.file.size - b.file.size);
+
+        for (const { relativePath, file } of normalizedEntries) {
+          await streamSingleFile(ws, sessionId, crypto.randomUUID(), relativePath, file);
+        }
+        continue;
+      }
+
       // FileSystemDirectoryHandle — use async generator
       const dirHandle = fileRef as FileSystemDirectoryHandle;
 
       for await (const { relativePath, isDirectory, file } of scanDirectory(dirHandle)) {
         const entryId = crypto.randomUUID();
-
-        // Send manifest-entry control message
-        ws.send(JSON.stringify({
-          type: 'manifest-entry',
-          sessionId,
-          fileId: entryId,
-          path: relativePath,
-          size: file ? file.size : 0,
-          mtime: file ? file.lastModified : Date.now(),
-          mimeType: file ? (file.type || 'application/octet-stream') : '',
-          isDirectory,
-        }));
-
-        if (!isDirectory && file && file.size > 0) {
-          // Stream raw binary chunks
-          let offset = 0;
-          while (offset < file.size) {
-            const slice = file.slice(offset, offset + CHUNK_SIZE);
-            const buffer = await slice.arrayBuffer();
-
-            // Header: [4-byte fileId length][fileId UTF-8][4-byte chunkIndex][raw chunk]
-            const fileIdBytes = new TextEncoder().encode(entryId);
-            const chunkIndex = Math.floor(offset / CHUNK_SIZE);
-            const header = new ArrayBuffer(4 + fileIdBytes.byteLength + 4);
-            const view = new DataView(header);
-            view.setUint32(0, fileIdBytes.byteLength, false);
-            new Uint8Array(header, 4, fileIdBytes.byteLength).set(fileIdBytes);
-            view.setUint32(4 + fileIdBytes.byteLength, chunkIndex, false);
-
-            const combined = new Uint8Array(header.byteLength + buffer.byteLength);
-            combined.set(new Uint8Array(header), 0);
-            combined.set(new Uint8Array(buffer), header.byteLength);
-
-            ws.send(combined.buffer);
-            offset += buffer.byteLength;
-          }
+        if (isDirectory) {
+          ws.send(JSON.stringify({
+            type: 'manifest-entry',
+            sessionId,
+            fileId: entryId,
+            path: relativePath,
+            size: 0,
+            mtime: Date.now(),
+            mimeType: '',
+            isDirectory: true,
+          }));
+          ws.send(JSON.stringify({ type: 'file-complete', sessionId, fileId: entryId }));
+        } else if (file) {
+          await streamSingleFile(ws, sessionId, entryId, relativePath, file);
         }
-
-        // Signal end of this file
-        ws.send(JSON.stringify({ type: 'file-complete', sessionId, fileId: entryId }));
       }
     } else {
       // Regular File object
       const file = fileRef as File;
-      const entryId = fileInfo.id;
       const normalizedPath = file.name.replace(/\\/g, '/');
-
-      ws.send(JSON.stringify({
-        type: 'manifest-entry',
-        sessionId,
-        fileId: entryId,
-        path: normalizedPath,
-        size: file.size,
-        mtime: file.lastModified,
-        mimeType: file.type || 'application/octet-stream',
-        isDirectory: false,
-      }));
-
-      if (file.size > 0) {
-        let offset = 0;
-        while (offset < file.size) {
-          const slice = file.slice(offset, offset + CHUNK_SIZE);
-          const buffer = await slice.arrayBuffer();
-
-          const fileIdBytes = new TextEncoder().encode(entryId);
-          const chunkIndex = Math.floor(offset / CHUNK_SIZE);
-          const header = new ArrayBuffer(4 + fileIdBytes.byteLength + 4);
-          const view = new DataView(header);
-          view.setUint32(0, fileIdBytes.byteLength, false);
-          new Uint8Array(header, 4, fileIdBytes.byteLength).set(fileIdBytes);
-          view.setUint32(4 + fileIdBytes.byteLength, chunkIndex, false);
-
-          const combined = new Uint8Array(header.byteLength + buffer.byteLength);
-          combined.set(new Uint8Array(header), 0);
-          combined.set(new Uint8Array(buffer), header.byteLength);
-
-          ws.send(combined.buffer);
-          offset += buffer.byteLength;
-        }
-      }
-
-      ws.send(JSON.stringify({ type: 'file-complete', sessionId, fileId: entryId }));
+      await streamSingleFile(ws, sessionId, fileInfo.id, normalizedPath, file);
     }
   }
 
@@ -404,6 +347,7 @@ export const lightningshareAPI = {
   getDeviceName: () => apiGet<{ name: string }>('/device-name').then((r) => r.name),
   setDeviceName: (name: string) => apiPost('/device-name', { name }).then(() => true),
   getDevices: () => apiGet<Device[]>('/devices'),
+  refreshDevices: () => apiPost<Device[]>('/devices/refresh'),
   getLocalIp: () => apiGet<{ ip: string }>('/local-ip').then((r) => r.ip),
   getSettings: () => apiGet<AppSettings>('/settings'),
   setSettings: (settings: Partial<AppSettings>) => apiPost<AppSettings>('/settings', settings),
@@ -427,10 +371,6 @@ export const lightningshareAPI = {
       fileRef: f,
     }));
   },
-
-  // Legacy helper still used by DropZone drag-and-drop.
-  uploadFiles: (files: File[], onProgress?: UploadProgressCallback) =>
-    uploadFiles(files, onProgress),
 
   // Prefer showDirectoryPicker (lazy, streaming). Falls back to webkitdirectory.
   selectFolder: async (_onProgress?: UploadProgressCallback): Promise<FileInfo[] | null> => {
@@ -470,13 +410,29 @@ export const lightningshareAPI = {
     deviceId: string,
     files: FileInfo[]
   ): Promise<{ success: boolean; sessionId?: string; error?: string }> => {
+    if (!files || files.length === 0) {
+      return { success: false, error: 'No files selected' };
+    }
+
     return new Promise((resolve) => {
       const wsUrl = `ws://${location.host}/ws-stream`;
       const streamWs = new WebSocket(wsUrl);
       streamWs.binaryType = 'arraybuffer';
+      let settled = false;
+
+      let responseTimeout: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (result: { success: boolean; sessionId?: string; error?: string }) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          if (responseTimeout) clearTimeout(responseTimeout);
+          resolve(result);
+        }
+      };
 
       const timeout = setTimeout(() => {
-        resolve({ success: false, error: 'Connection timed out' });
+        finish({ success: false, error: 'Connection timed out' });
         streamWs.close();
       }, 10000);
 
@@ -490,33 +446,38 @@ export const lightningshareAPI = {
 
           if (msg.type === 'ready') {
             clearTimeout(timeout);
-            resolve({ success: true, sessionId: msg.sessionId });
-            // Stream all files without blocking the resolve
-            startStreamingSession(streamWs, msg.sessionId, files).catch((err) => {
-              console.error('[StreamTransfer] Streaming error:', err);
-            });
+            // Stream all files; wait for manifest-done response ('transfer-started' or 'error')
+            startStreamingSession(streamWs, msg.sessionId, files)
+              .then(() => {
+                if (!settled) {
+                  responseTimeout = setTimeout(() => {
+                    finish({ success: false, error: 'Timed out waiting for transfer-started' });
+                    streamWs.close();
+                  }, 15_000);
+                }
+              })
+              .catch((err) => {
+                console.error('[StreamTransfer] Streaming error:', err);
+                finish({ success: false, error: err instanceof Error ? err.message : 'Streaming failed' });
+                streamWs.close();
+              });
+          } else if (msg.type === 'transfer-started') {
+            finish({ success: true, sessionId: msg.sessionId });
+            streamWs.close();
           } else if (msg.type === 'error') {
-            clearTimeout(timeout);
-            resolve({ success: false, error: msg.error });
+            finish({ success: false, error: msg.error || 'Transfer failed' });
             streamWs.close();
           }
         }
       };
 
       streamWs.onerror = () => {
-        clearTimeout(timeout);
-        resolve({ success: false, error: 'WebSocket connection failed — falling back to HTTP' });
+        finish({ success: false, error: 'WebSocket stream connection failed' });
         streamWs.close();
-        // Fallback: old HTTP upload + REST start
-        apiPost<{ success: boolean; sessionId?: string; error?: string }>(
-          '/transfer/start',
-          { deviceId, files: files.map((f) => ({ ...f, fileRef: undefined })) }
-        ).then(resolve).catch(() => resolve({ success: false, error: 'Transfer start failed' }));
       };
 
       streamWs.onclose = () => {
-        // If we haven't resolved yet
-        clearTimeout(timeout);
+        finish({ success: false, error: 'Stream connection closed before transfer started' });
       };
     });
   },
