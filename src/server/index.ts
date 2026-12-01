@@ -13,6 +13,7 @@ import { FileService } from '../services/file';
 import { BenchmarkService } from '../services/benchmark';
 import { networkMonitor } from '../services/network';
 import { validateRelativePath } from '../shared/pathValidation';
+import { pickNativeEntries } from './nativePicker';
 import {
   Device,
   FileInfo,
@@ -44,6 +45,8 @@ let settings: AppSettings = { ...DEFAULT_APP_SETTINGS, deviceName: os.hostname()
 
 const pendingFileData = new Map<string, { resolve: (p: string) => void; reject: (e: Error) => void }>();
 const sessionTempFiles = new Map<string, string[]>();
+const pickedTokens = new Map<string, { files: FileInfo[]; createdAt: number }>();
+const PICKED_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 function isAllowedPort(port: string): boolean {
   if (port === String(PORT)) return true;
@@ -753,6 +756,83 @@ function createApp(): express.Express {
       catch { return false; }
     });
     res.json(valid);
+  });
+
+  // --- Native OS file/folder picker (zero-copy direct disk streaming) ---
+  app.post('/api/pick-native', async (req, res) => {
+    const mode = req.body?.mode === 'folder' ? 'folder' : 'files';
+    try {
+      // Prune expired tokens
+      const now = Date.now();
+      for (const [tok, entry] of pickedTokens) {
+        if (now - entry.createdAt > PICKED_TOKEN_TTL_MS) {
+          pickedTokens.delete(tok);
+        }
+      }
+
+      const files = await pickNativeEntries(mode, fileService);
+      if (files.length === 0) {
+        return res.json({ cancelled: true, token: null, files: [] });
+      }
+
+      const token = uuidv4();
+      pickedTokens.set(token, { files, createdAt: now });
+      res.json({
+        cancelled: false,
+        token,
+        files: files.map((f) => ({
+          ...f,
+          path: '', // Never expose raw server filesystem paths to browser
+        })),
+      });
+    } catch (err) {
+      log.error('Native picker error:', err);
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/transfer/start-native', async (req, res) => {
+    const { deviceId, token, fileIds } = req.body as {
+      deviceId?: string;
+      token?: string;
+      fileIds?: string[];
+    };
+    if (!deviceId || !token) {
+      return res.status(400).json({ success: false, error: 'Missing deviceId or token' });
+    }
+
+    const picked = pickedTokens.get(token);
+    if (!picked) {
+      return res.status(404).json({ success: false, error: 'Picker token expired or invalid' });
+    }
+
+    const device = discoveryService.getDevices().find((d) => d.id === deviceId);
+    if (!device) {
+      return res.status(404).json({ success: false, error: 'Device not found' });
+    }
+
+    const selectedSet = Array.isArray(fileIds) ? new Set(fileIds) : null;
+    const filesToSend = selectedSet
+      ? picked.files.filter((f) => selectedSet.has(f.id))
+      : picked.files;
+
+    if (filesToSend.length === 0) {
+      return res.status(400).json({ success: false, error: 'No files selected' });
+    }
+
+    pickedTokens.delete(token);
+
+    try {
+      const session = await transferService.createSession(device, filesToSend, 'sending');
+      if (!session) {
+        return res.status(500).json({ success: false, error: 'Failed to create session' });
+      }
+      await transferService.startSession(session.id);
+      res.json({ success: true, sessionId: session.id });
+    } catch (err) {
+      log.error('Native transfer start error:', err);
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
   });
 
   // --- File selection (returns FileInfo from already-uploaded files) ---

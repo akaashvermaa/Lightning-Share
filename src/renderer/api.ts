@@ -356,8 +356,24 @@ export const lightningshareAPI = {
   selectDownloadPath: () =>
     apiGet<{ path: string }>('/download-path').then((r) => r.path),
 
-  // Returns FileInfo[] with fileRef attached — no pre-upload.
+  // Prefer OS native picker (zero-copy direct disk streaming). Falls back to browser <input>.
   selectFiles: async (_onProgress?: UploadProgressCallback): Promise<FileInfo[]> => {
+    try {
+      const nativeRes = await apiPost<{ cancelled: boolean; token: string | null; files: FileInfo[] }>(
+        '/pick-native',
+        { mode: 'files' },
+      );
+      if (nativeRes.cancelled) return [];
+      if (nativeRes.token && nativeRes.files.length > 0) {
+        return nativeRes.files.map((f) => ({
+          ...f,
+          fileRef: { nativeToken: nativeRes.token },
+        }));
+      }
+    } catch {
+      // Fall back to browser file picker
+    }
+
     const files = await pickFiles_helper(true);
     if (files.length === 0) return [];
     return files.map((f) => ({
@@ -372,8 +388,24 @@ export const lightningshareAPI = {
     }));
   },
 
-  // Prefer showDirectoryPicker (lazy, streaming). Falls back to webkitdirectory.
+  // Prefer OS native folder picker (zero-copy direct disk streaming). Falls back to browser pickers.
   selectFolder: async (_onProgress?: UploadProgressCallback): Promise<FileInfo[] | null> => {
+    try {
+      const nativeRes = await apiPost<{ cancelled: boolean; token: string | null; files: FileInfo[] }>(
+        '/pick-native',
+        { mode: 'folder' },
+      );
+      if (nativeRes.cancelled) return null;
+      if (nativeRes.token && nativeRes.files.length > 0) {
+        return nativeRes.files.map((f) => ({
+          ...f,
+          fileRef: { nativeToken: nativeRes.token },
+        }));
+      }
+    } catch {
+      // Fall back to browser directory picker
+    }
+
     if ('showDirectoryPicker' in window) {
       try {
         const handle = await (window as any).showDirectoryPicker({ mode: 'read' });
@@ -412,6 +444,15 @@ export const lightningshareAPI = {
   ): Promise<{ success: boolean; sessionId?: string; error?: string }> => {
     if (!files || files.length === 0) {
       return { success: false, error: 'No files selected' };
+    }
+
+    // Fast path: native OS picker token (zero-copy direct disk streaming)
+    const nativeToken = files[0]?.fileRef?.nativeToken;
+    if (typeof nativeToken === 'string' && nativeToken) {
+      return apiPost<{ success: boolean; sessionId?: string; error?: string }>(
+        '/transfer/start-native',
+        { deviceId, token: nativeToken, fileIds: files.map((f) => f.id) },
+      );
     }
 
     return new Promise((resolve) => {

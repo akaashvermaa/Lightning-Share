@@ -149,9 +149,8 @@ export class FileService {
     filePath: string,
     options: { start?: number; end?: number } = {}
   ): fs.ReadStream {
-    const chunkSize = options.end ? options.end - (options.start || 0) : 0;
     return fs.createReadStream(filePath, {
-      highWaterMark: getChunkSizeForFile(chunkSize),
+      highWaterMark: 4 * 1024 * 1024,
       ...options,
     });
   }

@@ -220,7 +220,9 @@ export default function DropZone({ onFilesSelected, onProgress }: DropZoneProps)
       <h3 className="text-lg font-medium text-slate-700 mb-2">
         {isPreparing ? 'Adding files...' : isDragOver ? 'Release to add files' : 'Drop files or folders here to send'}
       </h3>
-      <p className="text-sm text-slate-500">{isPreparing ? 'Preparing files for transfer' : 'or click to browse'}</p>
+      <p className="text-sm text-slate-500">
+        {isPreparing ? 'Preparing files for transfer' : 'or click to select (recommended for large files — zero-copy)'}
+      </p>
       {error && <p className="text-sm text-red-500 mt-3">{error}</p>}
     </div>
   );

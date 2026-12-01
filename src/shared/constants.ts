@@ -11,9 +11,9 @@ export const CHUNK_SIZE_MEDIUM = 1024 * 1024;
 export const CHUNK_SIZE_LARGE = 4 * 1024 * 1024;
 export const MAX_CHUNK_RETRIES = 3;
 export const RETRY_DELAY = 1000;
-export const TRANSFER_WINDOW_SIZE = 8;
+export const TRANSFER_WINDOW_SIZE = 16;
 export const MIN_TRANSFER_WINDOW_SIZE = 4;
-export const MAX_TRANSFER_WINDOW_SIZE = 32;
+export const MAX_TRANSFER_WINDOW_SIZE = 64;
 export const TCP_KEEPALIVE = 30000;
 export const COMPRESSION_THRESHOLD = 1024 * 1024;
 export const WINDOW_SIZE = 8192;
@@ -25,8 +25,8 @@ export const FILE_CHUNK_SIZES: Record<string, number> = {
 };
 
 export function getChunkSizeForFile(fileSize: number): number {
-  if (fileSize < 50 * 1024 * 1024) return CHUNK_SIZE_SMALL;
-  if (fileSize < 1024 * 1024 * 1024) return CHUNK_SIZE_MEDIUM;
+  if (fileSize < 10 * 1024 * 1024) return CHUNK_SIZE_MEDIUM;
+  if (fileSize < 200 * 1024 * 1024) return 2 * 1024 * 1024;
   return CHUNK_SIZE_LARGE;
 }
 

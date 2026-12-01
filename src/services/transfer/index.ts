@@ -7,6 +7,7 @@ import { deflateRaw, inflateRaw } from 'zlib';
 import { promisify } from 'util';
 import { EventEmitter } from 'events';
 import { monitorEventLoopDelay } from 'perf_hooks';
+import { createHash } from 'blake3';
 import { v4 as uuidv4 } from 'uuid';
 import log from '../../shared/logger';
 import {
@@ -124,6 +125,7 @@ export class TransferService extends EventEmitter {
   // Write Buffer Queue: one sequential promise chain per file so that
   // concurrent chunk handlers never issue overlapping pwrite calls.
   private writeQueues: Map<string, Promise<void>> = new Map();
+  private recvStreamHashers: Map<string, { hasher: ReturnType<typeof createHash>; nextIndex: number; valid: boolean }> = new Map();
   // Persistent Send Queue: ordered list of session IDs waiting to connect.
   // Sessions are processed one-at-a-time to avoid simultaneous reconnect races.
   private sendQueue: string[] = [];
@@ -232,6 +234,7 @@ export class TransferService extends EventEmitter {
             downloadPath: internal.downloadPath,
             fileProgress: internal.fileProgress,
             filePaths: internal.filePaths,
+            partPaths: internal.partPaths,
             currentFileIndex: internal.currentFileIndex,
             windowSize: internal.windowSize,
             skippedFiles: internal.skippedFiles
@@ -260,7 +263,7 @@ export class TransferService extends EventEmitter {
       };
       const tempFile = `${TRANSFER_STATE_FILE}.tmp`;
       fs.writeFileSync(tempFile, JSON.stringify(state), 'utf8');
-      const tempHandle = fs.openSync(tempFile, 'r');
+      const tempHandle = fs.openSync(tempFile, 'r+');
       try {
         fs.fsyncSync(tempHandle);
       } finally {
@@ -920,6 +923,20 @@ export class TransferService extends EventEmitter {
         this.writeQueues.set(queueKey, nextWrite);
         // Await so that ack is only sent after the write is committed to the queue
         await nextWrite;
+
+        let hashState = this.recvStreamHashers.get(queueKey);
+        if (!hashState) {
+          hashState = { hasher: createHash(), nextIndex: 0, valid: true };
+          this.recvStreamHashers.set(queueKey, hashState);
+        }
+        if (hashState.valid) {
+          if (chunkIndex === hashState.nextIndex) {
+            hashState.hasher.update(chunkBuffer);
+            hashState.nextIndex++;
+          } else {
+            hashState.valid = false;
+          }
+        }
       }
       resumeState.acknowledgedChunks.add(chunkIndex);
     }
@@ -1024,6 +1041,7 @@ export class TransferService extends EventEmitter {
     }
 
     const filePath = (session as any).filePaths?.[fileId];
+    const partPath = (session as any).partPaths?.[fileId];
     let verifiedPath = filePath;
     if (!verifiedPath) {
       const handle = await this.createWriteHandle(session, fileId);
@@ -1035,8 +1053,19 @@ export class TransferService extends EventEmitter {
       verifiedPath = (session as any).filePaths?.[fileId];
     }
 
-    if (verifiedPath && !fileInfo.isDirectory) {
-      const isValid = await this.fileService.verifyFileChecksum(verifiedPath, checksum);
+    const activePartPath = (session as any).partPaths?.[fileId] || partPath;
+    const pathToVerify = activePartPath && fs.existsSync(activePartPath) ? activePartPath : verifiedPath;
+
+    if (pathToVerify && !fileInfo.isDirectory) {
+      let isValid: boolean;
+      const hashState = this.recvStreamHashers.get(key);
+      this.recvStreamHashers.delete(key);
+      const expectedChunks = this.fileService.createChunks(fileInfo.size, fileId).length;
+      if (hashState && hashState.valid && hashState.nextIndex === expectedChunks) {
+        isValid = hashState.hasher.digest('hex') === checksum;
+      } else {
+        isValid = await this.fileService.verifyFileChecksum(pathToVerify, checksum);
+      }
       if (!isValid) {
         log.error(`File ${fileId} checksum mismatch after transfer`);
         session.status = 'failed';
@@ -1044,6 +1073,12 @@ export class TransferService extends EventEmitter {
         this.emit('session-error', session.id, session.error);
         return;
       }
+
+      if (activePartPath && verifiedPath && activePartPath !== verifiedPath && fs.existsSync(activePartPath)) {
+        await fs.promises.rename(activePartPath, verifiedPath);
+      }
+    } else {
+      this.recvStreamHashers.delete(key);
     }
 
     if (verifiedPath) {
@@ -1269,7 +1304,11 @@ export class TransferService extends EventEmitter {
 
     const downloadPath = (session as any).downloadPath || '';
     const persistedPath = (session as any).filePaths?.[fileId];
-    const isResume = Boolean(persistedPath && fs.existsSync(persistedPath));
+    const persistedPartPath = (session as any).partPaths?.[fileId];
+    const isResume = Boolean(
+      persistedPath &&
+      ((persistedPartPath && fs.existsSync(persistedPartPath)) || fs.existsSync(persistedPath)),
+    );
     const sanitizedName = sanitizeRelativePath(fileInfo.name);
     let filePath = persistedPath || path.join(downloadPath, sanitizedName);
     if (!isPathInsideBase(downloadPath, filePath)) {
@@ -1292,9 +1331,14 @@ export class TransferService extends EventEmitter {
       return null;
     }
 
-    const handle = await fs.promises.open(filePath, isResume ? 'r+' : 'w+');
+    const partPath = persistedPartPath || `${filePath}.part`;
+    (session as any).partPaths = (session as any).partPaths || {};
+    (session as any).partPaths[fileId] = partPath;
+
+    const openFlags = isResume && fs.existsSync(partPath) ? 'r+' : 'w+';
+    const handle = await fs.promises.open(partPath, openFlags);
     this.writeHandles.set(key, handle);
-    log.info(`Created random-access write handle for ${fileInfo.name} -> ${filePath}`);
+    log.info(`Created random-access write handle for ${fileInfo.name} -> ${partPath}`);
     return handle;
   }
 
@@ -1416,6 +1460,9 @@ export class TransferService extends EventEmitter {
       chunks,
       inFlight: new Set<number>(),
       acknowledged: new Set<number>(),
+      streamHasher: createHash(),
+      nextHashChunkIndex: 0,
+      streamHashValid: true,
     };
   }
 
@@ -1563,9 +1610,14 @@ export class TransferService extends EventEmitter {
           if (!this.awaitingComplete.has(completionKey)) {
             this.awaitingComplete.add(completionKey);
             try {
-              const fileChecksum = af.file.isDirectory
-                ? ''
-                : await this.fileService.calculateFileChecksum(af.file.path);
+              let fileChecksum = '';
+              if (!af.file.isDirectory) {
+                if (af.streamHashValid && af.nextHashChunkIndex === af.chunks.length) {
+                  fileChecksum = af.streamHasher.digest('hex');
+                } else {
+                  fileChecksum = await this.fileService.calculateFileChecksum(af.file.path);
+                }
+              }
               this.sendMessage(socket, {
                 type: 'complete',
                 sessionId: session.id,
@@ -1592,6 +1644,15 @@ export class TransferService extends EventEmitter {
       session.error = `Failed to read chunk ${unacknowledged.index}`;
       this.emit('session-error', session.id, session.error);
       return;
+    }
+
+    if (activeFile.streamHashValid) {
+      if (unacknowledged.index === activeFile.nextHashChunkIndex) {
+        activeFile.streamHasher.update(chunkData);
+        activeFile.nextHashChunkIndex++;
+      } else {
+        activeFile.streamHashValid = false;
+      }
     }
 
     const metrics = session as any;
@@ -2051,7 +2112,10 @@ export class TransferService extends EventEmitter {
     if (reconnectState?.timer) clearTimeout(reconnectState.timer);
     this.reconnects.delete(sessionId);
     this.awaitingComplete.forEach(key => {
-      if (key.startsWith(`${sessionId}:`)) this.awaitingComplete.delete(key);
+      if (key.startsWith(`${sessionId}:`)) {
+        this.awaitingComplete.delete(key);
+        this.recvStreamHashers.delete(key);
+      }
     });
     this.clearSessionConnections(sessionId);
 
@@ -2270,6 +2334,7 @@ export class TransferService extends EventEmitter {
     this.connectionPool.destroyAll();
     this.reconnects.clear();
     this.awaitingComplete.clear();
+    this.recvStreamHashers.clear();
     this.chunkReadAhead.clear();
 
     for (const handle of this.writeHandles.values()) {
